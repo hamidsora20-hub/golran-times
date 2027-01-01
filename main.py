@@ -6,404 +6,416 @@ import time
 import html
 import hashlib
 import urllib.request
+import urllib.error
 import xml.etree.ElementTree as ET
 
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlparse
 
-# =====================================
-# تنظیمات اصلی گلران تایمز
-# =====================================
+
+# ==========================================
+# تنظیمات اصلی
+# ==========================================
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHANNEL = "@GolranTimes"
 
-RSS_URL = "https://www.tolonews.com/rss.xml"
+RSS_URLS = [
+    "https://tolonews.com/rss.xml",
+    "https://www.tolonews.com/rss.xml",
+]
+
 STATE_FILE = "published.json"
 
 MAX_NEWS_PER_RUN = 5
 MAX_AGE_HOURS = 48
 
-BASE_URL = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+TELEGRAM_URL = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
 
-# =====================================
-# کلمات دسته‌بندی خبرها
-# =====================================
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/rss+xml, application/xml, text/xml, */*",
+    "Accept-Language": "fa,ps;q=0.9,en;q=0.5",
+    "Connection": "close",
+}
+
+
+# ==========================================
+# دسته‌بندی خبرها
+# ==========================================
 
 CATEGORY_KEYWORDS = {
     "⚽ ورزش": [
-        "فوتبال", "ورزش", "بازیکن", "مسابقه", "لیگ",
-        "تیم ملی", "کریکت", "والیبال", "بسکتبال",
-        "کشتی", "قهرمانی", "جام جهانی", "مربی",
-        "لوبه", "لوبې", "کرکټ", "فوټبال", "لوبغاړی",
-        "اتلولۍ", "سیالۍ"
+        "فوتبال", "ورزش", "تیم ملی", "بازیکن", "مسابقه",
+        "لیگ", "جام", "کریکت", "ورزشکار", "گل"
     ],
 
     "💻 تکنولوژی": [
-        "تکنولوژی", "فناوری", "هوش مصنوعی", "اینترنت",
-        "موبایل", "گوشی", "کمپیوتر", "دیجیتال",
-        "ټکنالوژي", "کمپیوټر", "مصنوعي ځیرکتیا"
+        "تکنولوژی", "فناوری", "انترنت", "هوش مصنوعی",
+        "موبایل", "کمپیوتر", "دیجیتال", "سایبری"
     ],
 
     "💰 اقتصاد": [
-        "اقتصاد", "بازار", "قیمت", "تجارت", "سرمایه",
-        "بانک", "دلار", "افغانی", "صادرات", "واردات",
-        "اقتصادي", "سوداګرۍ", "بازار", "پانګونه"
+        "اقتصاد", "پول", "بازار", "بانک", "تجارت",
+        "سرمایه", "قیمت", "صادرات", "واردات", "کار"
     ],
 
     "🚨 حوادث": [
-        "حادثه", "تصادف", "انفجار", "زلزله", "سیل",
-        "آتش‌سوزی", "کشته", "زخمی", "حادثې", "چاودنه",
-        "زلزله", "اورلګېدنه", "ټپیان", "مړه"
+        "حادثه", "زلزله", "سیلاب", "انفجار", "آتش",
+        "تلفات", "تصادف", "طوفان", "باران"
     ],
 
-    "🏛️ سیاست": [
-        "دولت", "رئیس جمهور", "وزیر", "پارلمان",
-        "انتخابات", "سیاست", "مذاکرات", "سفارت",
-        "حکومت", "سیاسي", "ولسمشر", "وزیر",
-        "پارلمان", "ټاکنې", "ډیپلوماسي"
+    "🌍 سیاست و جهان": [
+        "دولت", "حکومت", "وزیر", "رئیس جمهور",
+        "سیاست", "سازمان ملل", "جهان", "کشور",
+        "مذاکرات", "پارلمان"
     ],
 
     "🎬 سرگرمی": [
-        "سینما", "فیلم", "هنر", "موسیقی", "بازیگر",
-        "خواننده", "فرهنگ", "تلویزیون", "سندرغاړی",
-        "هنرمند", "کلتور", "فلم"
-    ]
+        "سینما", "هنرمند", "فیلم", "موسیقی",
+        "فرهنگ", "بازیگر", "سرگرمی"
+    ],
 }
 
-# =====================================
-# پاک‌سازی عنوان
-# =====================================
 
-def clean_title(title):
+# ==========================================
+# پاک‌سازی متن
+# ==========================================
 
-    title = html.unescape(title)
-    title = re.sub(r"<[^>]+>", "", title)
-    title = re.sub(r"\s+", " ", title)
+def clean_text(value):
+    if not value:
+        return ""
 
-    return title.strip()
+    value = html.unescape(str(value))
+    value = re.sub(r"<[^>]+>", " ", value)
+    value = re.sub(r"\s+", " ", value)
+
+    return value.strip()
 
 
-# =====================================
+# ==========================================
 # بررسی زبان دری و پشتو
-# =====================================
+# ==========================================
 
-def is_dari_or_pashto(title):
-
-    if not title:
+def is_dari_or_pashto(text):
+    if not text:
         return False
 
-    letters = [
-        char for char in title
-        if char.isalpha()
-    ]
+    letters = re.findall(r"[A-Za-z\u0600-\u06FF]", text)
 
     if not letters:
         return False
 
-    arabic_letters = [
-        char for char in letters
-        if (
-            "\u0600" <= char <= "\u06ff"
-            or "\u0750" <= char <= "\u077f"
-            or "\u08a0" <= char <= "\u08ff"
-            or "\ufb50" <= char <= "\ufdff"
-            or "\ufe70" <= char <= "\ufeff"
-        )
-    ]
+    arabic_letters = re.findall(r"[\u0600-\u06FF]", text)
 
     ratio = len(arabic_letters) / len(letters)
 
     return ratio >= 0.45
 
 
-# =====================================
-# بررسی منبع خبر
-# =====================================
+# ==========================================
+# بررسی دامنه رسمی طلوع‌نیوز
+# ==========================================
 
 def is_official_source(link):
-
     try:
-        host = urlparse(link).hostname or ""
-        host = host.lower()
+        hostname = urlparse(link).hostname
+
+        if not hostname:
+            return False
+
+        hostname = hostname.lower()
 
         return (
-            host == "tolonews.com"
-            or host.endswith(".tolonews.com")
+            hostname == "tolonews.com"
+            or hostname.endswith(".tolonews.com")
         )
 
     except Exception:
         return False
 
 
-# =====================================
-# حذف خبرهای نامعتبر
-# =====================================
+# ==========================================
+# رد کردن خبرهای نامعتبر
+# ==========================================
 
 def is_valid_news(title, link):
-
-    if not title or len(title) < 12:
+    if not title or not link:
         return False
 
-    if len(title) > 300:
+    if len(title) < 12 or len(title) > 300:
         return False
 
     if not is_official_source(link):
-        print("رد شد؛ لینک غیررسمی:", link)
         return False
 
     if not is_dari_or_pashto(title):
-        print("رد شد؛ زبان غیر دری و پشتو:", title)
         return False
 
-    blocked = [
-        "youtube",
-        "facebook",
-        "instagram",
-        "tiktok",
-        "twitter",
+    blocked_words = [
+        "youtube.com",
+        "youtu.be",
+        "facebook.com",
+        "instagram.com",
+        "tiktok.com",
+        "twitter.com",
         "x.com",
-        "مجموعه خبری تلویزیون",
-        "ویدیو یوتیوب",
-        "فیسبوک"
+        "subscribe",
+        "اشتراک کنید",
+        "ویدیو را ببینید",
     ]
 
-    lower_title = title.lower()
+    combined = (title + " " + link).lower()
 
-    for word in blocked:
-        if word in lower_title:
-            print("رد شد؛ عنوان نامعتبر:", title)
+    for word in blocked_words:
+        if word in combined:
             return False
 
     return True
 
 
-# =====================================
+# ==========================================
 # تشخیص دسته خبر
-# =====================================
+# ==========================================
 
-def detect_category(title):
-
-    lower_title = title.lower()
+def detect_category(title, description=""):
+    text = (title + " " + description).lower()
 
     for category, keywords in CATEGORY_KEYWORDS.items():
-
         for keyword in keywords:
-
-            if keyword.lower() in lower_title:
+            if keyword.lower() in text:
                 return category
 
     return "🇦🇫 افغانستان"
 
 
-# =====================================
-# دریافت RSS طلوع‌نیوز
-# =====================================
+# ==========================================
+# دریافت تاریخ خبر
+# ==========================================
 
-def fetch_news():
-
-    request = urllib.request.Request(
-        RSS_URL,
-        headers={
-            "User-Agent": "Mozilla/5.0 GolranTimes/3.0"
-        }
+def get_news_date(item):
+    date_text = (
+        item.findtext("pubDate")
+        or item.findtext("{http://purl.org/dc/elements/1.1/}date")
+        or ""
     )
 
+    if not date_text:
+        return None
+
     try:
+        date_value = parsedate_to_datetime(date_text)
 
-        with urllib.request.urlopen(
-            request,
-            timeout=30
-        ) as response:
+        if date_value.tzinfo is None:
+            date_value = date_value.replace(tzinfo=timezone.utc)
 
-            data = response.read()
+        return date_value.astimezone(timezone.utc)
 
-        root = ET.fromstring(data)
-
-        items = root.findall(".//item")
-
-        results = []
-
-        now = datetime.now(timezone.utc).timestamp()
-
-        minimum_time = now - MAX_AGE_HOURS * 3600
-
-        for item in items:
-
-            title = clean_title(
-                item.findtext("title", "")
+    except Exception:
+        try:
+            date_value = datetime.fromisoformat(
+                date_text.replace("Z", "+00:00")
             )
 
-            link = item.findtext(
-                "link", ""
-            ).strip()
+            if date_value.tzinfo is None:
+                date_value = date_value.replace(tzinfo=timezone.utc)
 
-            pub_date = item.findtext(
-                "pubDate", ""
-            ).strip()
+            return date_value.astimezone(timezone.utc)
 
-            if not is_valid_news(title, link):
-                continue
+        except Exception:
+            return None
 
-            # بررسی تاریخ انتشار
 
-            try:
+# ==========================================
+# دریافت RSS از طلوع‌نیوز
+# ==========================================
 
-                published = parsedate_to_datetime(pub_date)
+def fetch_rss(url):
+    request = urllib.request.Request(
+        url,
+        headers=HEADERS
+    )
 
-                if published.tzinfo is None:
-                    published = published.replace(
-                        tzinfo=timezone.utc
-                    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        content = response.read()
 
-                timestamp = published.timestamp()
+    return ET.fromstring(content)
 
-            except Exception:
 
-                print("رد شد؛ تاریخ نامعتبر:", title)
-                continue
+def fetch_news():
+    root = None
+    successful_url = None
 
-            if timestamp < minimum_time:
-                print("رد شد؛ خبر قدیمی:", title)
-                continue
+    for url in RSS_URLS:
+        try:
+            print("در حال دریافت RSS:", url)
 
-            if timestamp > now + 3600:
-                print("رد شد؛ تاریخ آینده:", title)
-                continue
+            root = fetch_rss(url)
+            successful_url = url
 
-            results.append({
-                "title": title,
-                "link": link,
-                "timestamp": timestamp,
-                "category": detect_category(title)
-            })
+            print("RSS با موفقیت دریافت شد.")
+            break
 
-        return results
+        except Exception as error:
+            print("خطا در دریافت:", url)
+            print("جزئیات:", error)
 
-    except Exception as error:
+    if root is None:
+        print("هیچ‌کدام از آدرس‌های RSS قابل دریافت نبودند.")
+        return []
 
-        print("خطا در دریافت RSS طلوع‌نیوز:", error)
+    items = root.findall(".//item")
+
+    if not items:
+        print("هیچ خبر RSS پیدا نشد.")
+        return []
+
+    print("تعداد خبرهای موجود در RSS:", len(items))
+    print("منبع فعال:", successful_url)
+
+    news_list = []
+
+    now = datetime.now(timezone.utc)
+    oldest_allowed = now - timedelta(hours=MAX_AGE_HOURS)
+
+    for item in items:
+        title = clean_text(item.findtext("title", ""))
+        link = clean_text(item.findtext("link", ""))
+
+        description = clean_text(
+            item.findtext("description", "")
+        )
+
+        published = get_news_date(item)
+
+        if not is_valid_news(title, link):
+            continue
+
+        if published is None:
+            print("خبر بدون تاریخ معتبر رد شد:", title)
+            continue
+
+        if published < oldest_allowed or published > now + timedelta(hours=1):
+            continue
+
+        category = detect_category(title, description)
+
+        news_list.append({
+            "title": title,
+            "link": link,
+            "description": description,
+            "date": published.isoformat(),
+            "category": category,
+        })
+
+    news_list.sort(
+        key=lambda news: news["date"],
+        reverse=True
+    )
+
+    print("تعداد خبرهای معتبر دریافت‌شده:", len(news_list))
+
+    return news_list
+
+
+# ==========================================
+# ذخیره خبرهای منتشرشده
+# ==========================================
+
+def load_state():
+    if not os.path.exists(STATE_FILE):
+        return []
+
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as file:
+            data = json.load(file)
+
+        if isinstance(data, list):
+            return data
 
         return []
 
-
-# =====================================
-# مدیریت خبرهای منتشرشده
-# =====================================
-
-def load_state():
-
-    try:
-
-        with open(
-            STATE_FILE,
-            "r",
-            encoding="utf-8"
-        ) as file:
-
-            return set(json.load(file))
-
     except Exception:
-
-        return set()
+        return []
 
 
 def save_state(published):
-
-    with open(
-        STATE_FILE,
-        "w",
-        encoding="utf-8"
-    ) as file:
-
+    with open(STATE_FILE, "w", encoding="utf-8") as file:
         json.dump(
-            list(published)[-3000:],
+            published[-5000:],
             file,
-            ensure_ascii=False
+            ensure_ascii=False,
+            indent=2
         )
 
 
-def news_hash(news):
-
-    value = news["link"]
-
+def news_hash(link):
     return hashlib.sha256(
-        value.encode("utf-8")
+        link.encode("utf-8")
     ).hexdigest()
 
 
-# =====================================
+# ==========================================
 # ارسال خبر به تلگرام
-# =====================================
+# ==========================================
 
 def send_telegram(news):
-
     title = html.escape(news["title"])
-
-    link = html.escape(
-        news["link"],
-        quote=True
-    )
+    category = html.escape(news["category"])
+    link = html.escape(news["link"], quote=True)
 
     message = (
-        f"<b>🔴 گلران تایمز | GOLRAN TIMES</b>\n\n"
-        f"<b>{news['category']}</b>\n\n"
-        f"📰 <b>{title}</b>\n\n"
-        f"🔗 <a href=\"{link}\">منبع خبر: طلوع‌نیوز</a>\n\n"
-        f"━━━━━━━━━━━━━━\n"
-        f"📡 @GolranTimes"
+        f"{category}\n\n"
+        f"<b>{title}</b>\n\n"
+        f"🔗 <a href=\"{link}\">ادامه خبر در طلوع‌نیوز</a>\n\n"
+        f"📢 <b>گلران تایمز</b>\n"
+        f"@GolranTimes"
     )
 
-    payload = json.dumps({
+    payload = {
         "chat_id": CHANNEL,
         "text": message,
         "parse_mode": "HTML",
-        "disable_web_page_preview": False
-    }).encode("utf-8")
+        "disable_web_page_preview": False,
+    }
+
+    data = json.dumps(payload).encode("utf-8")
 
     request = urllib.request.Request(
-        BASE_URL,
-        data=payload,
+        TELEGRAM_URL,
+        data=data,
         headers={
-            "Content-Type": "application/json"
-        }
+            "Content-Type": "application/json",
+            "User-Agent": "GolranTimesBot/1.0",
+        },
+        method="POST"
     )
 
     try:
-
-        with urllib.request.urlopen(
-            request,
-            timeout=30
-        ) as response:
-
-            result = json.loads(
-                response.read().decode("utf-8")
-            )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            result = json.loads(response.read().decode("utf-8"))
 
         if result.get("ok"):
-
-            print("خبر منتشر شد:", news["title"])
-
+            print("خبر با موفقیت منتشر شد:", news["title"])
             return True
 
         print("خطای تلگرام:", result)
-
         return False
 
     except Exception as error:
-
-        print("خطا در ارسال خبر:", error)
-
+        print("خطا در ارسال تلگرام:", error)
         return False
 
 
-# =====================================
-# اجرای اصلی
-# =====================================
+# ==========================================
+# اجرای اصلی ربات
+# ==========================================
 
 def main():
-
     print("================================")
     print("ربات گلران تایمز شروع شد")
     print("منبع: TOLOnews")
@@ -411,43 +423,41 @@ def main():
     print("================================")
 
     published = load_state()
+    news_list = fetch_news()
 
-    all_news = fetch_news()
+    if not news_list:
+        print("خبر معتبر جدیدی دریافت نشد.")
 
-    print(
-        "تعداد خبرهای معتبر دریافت‌شده:",
-        len(all_news)
-    )
+    published_set = set(published)
 
-    all_news.sort(
-        key=lambda news: news["timestamp"],
-        reverse=True
-    )
+    sent_count = 0
 
-    sent = 0
-
-    for news in all_news:
-
-        if sent >= MAX_NEWS_PER_RUN:
+    for news in news_list:
+        if sent_count >= MAX_NEWS_PER_RUN:
             break
 
-        identifier = news_hash(news)
+        news_id = news_hash(news["link"])
 
-        if identifier in published:
+        if news_id in published_set:
             continue
 
-        if send_telegram(news):
+        success = send_telegram(news)
 
-            published.add(identifier)
+        if success:
+            published.append(news_id)
+            published_set.add(news_id)
 
-            save_state(published)
-
-            sent += 1
+            sent_count += 1
 
             time.sleep(2)
 
+        else:
+            print("ارسال خبر ناموفق بود؛ خبر در فهرست منتشرشده ثبت نشد.")
+
+    save_state(published)
+
     print("================================")
-    print("تعداد خبرهای منتشرشده:", sent)
+    print("تعداد خبرهای منتشرشده:", sent_count)
     print("پایان اجرای گلران تایمز")
     print("================================")
 
